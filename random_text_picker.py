@@ -47,6 +47,102 @@ ACTION_TAG_CACHE_FILE = os.path.join(
 )
 _ACTION_TAG_CACHE = None
 
+APPEARANCE_BODY_ENDINGS = frozenset({
+    "abs",
+    "anus",
+    "arms",
+    "armpit",
+    "armpits",
+    "belly",
+    "breast",
+    "breasts",
+    "cleavage",
+    "ear",
+    "ears",
+    "eyebrows",
+    "eyelashes",
+    "eyes",
+    "face",
+    "feet",
+    "fingers",
+    "hair",
+    "hands",
+    "hips",
+    "horns",
+    "legs",
+    "lips",
+    "mouth",
+    "muscles",
+    "navel",
+    "nipple",
+    "nipples",
+    "nose",
+    "penis",
+    "pupils",
+    "pussy",
+    "shoulder",
+    "shoulders",
+    "skin",
+    "stomach",
+    "tail",
+    "teeth",
+    "thigh",
+    "thighs",
+    "toes",
+    "tongue",
+    "tooth",
+    "vagina",
+    "waist",
+})
+
+APPEARANCE_STANDALONE_TAGS = frozenset({
+    "bald",
+    "birthmark",
+    "curvy",
+    "fat",
+    "freckles",
+    "hairy",
+    "heterochromia",
+    "muscular",
+    "petite",
+    "plump",
+    "scar",
+    "scars",
+    "skinny",
+    "slender",
+    "tattoo",
+    "tattoos",
+    "toned",
+})
+
+APPEARANCE_CONTEXT_MARKERS = (
+    " after ",
+    " against ",
+    " at ",
+    " before ",
+    " between ",
+    " closed ",
+    " covered ",
+    " cum ",
+    " down ",
+    " from ",
+    " holding ",
+    " in ",
+    " lift ",
+    " lifting ",
+    " looking ",
+    " on ",
+    " open ",
+    " out ",
+    " over ",
+    " spread ",
+    " through ",
+    " touching ",
+    " under ",
+    " up ",
+    " with ",
+)
+
 LORA_TRIGGER_PRESET_LEGACY_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "lora_trigger_presets.json"
 )
@@ -258,12 +354,20 @@ def _load_action_tag_cache():
             )
         with gzip.open(ACTION_TAG_CACHE_FILE, "rt", encoding="utf-8") as file:
             payload = json.load(file)
-        if payload.get("schema_version") not in {1, 2} or not isinstance(payload.get("tags"), dict):
+        if payload.get("schema_version") not in {1, 2, 3} or not isinstance(payload.get("tags"), dict):
             raise ValueError(f"Unsupported action tag semantic cache: {ACTION_TAG_CACHE_FILE}")
         character_tags = payload.get("character_tags", [])
         if not isinstance(character_tags, list):
             raise ValueError(f"Invalid character tag cache: {ACTION_TAG_CACHE_FILE}")
+        copyright_tags = payload.get("copyright_tags", [])
+        if not isinstance(copyright_tags, list):
+            raise ValueError(f"Invalid copyright tag cache: {ACTION_TAG_CACHE_FILE}")
+        appearance_tags = payload.get("appearance_tags", {})
+        if not isinstance(appearance_tags, dict):
+            raise ValueError(f"Invalid appearance tag cache: {ACTION_TAG_CACHE_FILE}")
         payload["_character_tag_set"] = frozenset(character_tags)
+        payload["_copyright_tag_set"] = frozenset(copyright_tags)
+        payload["_appearance_tag_map"] = appearance_tags
         _ACTION_TAG_CACHE = payload
     return _ACTION_TAG_CACHE
 
@@ -276,6 +380,48 @@ def _canonicalize_action_tag(tag):
 
 def _split_tagger_output_line(line):
     return [tag.strip() for tag in line.split(",") if tag.strip()]
+
+
+def _is_intrinsic_appearance_tag(tag, cache, preset):
+    """Return True only for high-confidence intrinsic appearance tags."""
+    canonical_tag = _canonicalize_action_tag(tag)
+    padded_tag = f" {canonical_tag} "
+    if any(marker in padded_tag for marker in APPEARANCE_CONTEXT_MARKERS):
+        return False
+
+    words = canonical_tag.replace("-", " ").split()
+    while words and words[-1] in {"only", "visible"}:
+        words.pop()
+    if not words:
+        return False
+
+    if canonical_tag in APPEARANCE_STANDALONE_TAGS:
+        return True
+    if words[-1] in APPEARANCE_BODY_ENDINGS:
+        return True
+
+    classification = cache["_appearance_tag_map"].get(canonical_tag)
+    if classification is None:
+        return False
+
+    semantic_thresholds = {
+        "strict": (0.85, 0.75),
+        "balanced": (0.80, 0.70),
+        "all_candidates": (0.75, 0.60),
+    }
+    minimum_score, minimum_margin = semantic_thresholds[preset]
+    return (
+        float(classification["score"]) >= minimum_score
+        and float(classification["margin"]) >= minimum_margin
+    )
+
+
+def _is_censor_artifact_tag(tag):
+    """Match censorship artifacts without removing positive uncensored tags."""
+    canonical_tag = _canonicalize_action_tag(tag)
+    if "uncensored" in canonical_tag or "decensored" in canonical_tag:
+        return False
+    return "censor" in canonical_tag
 
 
 class RandomTextPicker:
@@ -370,7 +516,7 @@ class AnimaPromptFormatter:
 
 
 class CLTaggerActionFilter:
-    """Filter CL Tagger v2 text output using the first semantic classification cache."""
+    """Remove identity and intrinsic appearance while preserving prompt context."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -383,7 +529,7 @@ class CLTaggerActionFilter:
             }
         }
 
-    RETURN_TYPES = ("STRING", "STRING", "INT", "INT", "STRING", "INT")
+    RETURN_TYPES = ("STRING", "STRING", "INT", "INT", "STRING", "INT", "STRING")
     RETURN_NAMES = (
         "filtered_tags",
         "removed_tags",
@@ -391,22 +537,19 @@ class CLTaggerActionFilter:
         "removed_count",
         "character_tags",
         "character_count",
+        "censor_filtered_tags",
     )
     FUNCTION = "filter_tags"
     CATEGORY = "text/tagger"
 
     def filter_tags(self, tags, preset, include_gaze, separator):
         cache = _load_action_tag_cache()
-        try:
-            thresholds = cache["presets"][preset]
-        except KeyError as error:
-            raise ValueError(f"Unknown action filter preset: {preset}") from error
-
-        minimum_score = float(thresholds["score"])
-        minimum_margin = float(thresholds["margin"])
+        if preset not in {"balanced", "strict", "all_candidates"}:
+            raise ValueError(f"Unknown action filter preset: {preset}")
         filtered_lines = []
         removed_lines = []
         character_lines = []
+        censor_filtered_lines = []
         kept_count = 0
         removed_count = 0
         character_count = 0
@@ -416,32 +559,46 @@ class CLTaggerActionFilter:
             kept = []
             removed = []
             characters = []
+            censor_kept = []
             for original_tag in _split_tagger_output_line(line):
                 canonical_tag = _canonicalize_action_tag(original_tag)
-                if canonical_tag in cache["_character_tag_set"]:
+                is_character = canonical_tag in cache["_character_tag_set"]
+                is_copyright = canonical_tag in cache["_copyright_tag_set"]
+                is_censor_artifact = (
+                    not is_character
+                    and not is_copyright
+                    and _is_censor_artifact_tag(original_tag)
+                )
+                if is_character:
                     characters.append(original_tag.replace("_", " "))
                     character_count += 1
-                classification = cache["tags"].get(canonical_tag)
-                should_keep = classification is not None
-                if should_keep and classification["category"] == "gaze_eye_state" and not include_gaze:
-                    should_keep = False
-                if should_keep and classification["category"] not in {"action_pose", "gaze_eye_state"}:
-                    should_keep = False
-                if should_keep and float(classification["score"]) < minimum_score:
-                    should_keep = False
-                if should_keep and float(classification["margin"]) < minimum_margin:
-                    should_keep = False
+                if not is_censor_artifact:
+                    censor_kept.append(original_tag)
 
-                if should_keep:
-                    kept.append(original_tag)
-                    kept_count += 1
-                else:
+                should_remove = (
+                    is_character
+                    or is_copyright
+                    or is_censor_artifact
+                    or _is_intrinsic_appearance_tag(original_tag, cache, preset)
+                )
+                if not should_remove and not include_gaze:
+                    classification = cache["tags"].get(canonical_tag)
+                    should_remove = (
+                        classification is not None
+                        and classification["category"] == "gaze_eye_state"
+                    )
+
+                if should_remove:
                     removed.append(original_tag)
                     removed_count += 1
+                else:
+                    kept.append(original_tag)
+                    kept_count += 1
 
             filtered_lines.append(separator.join(kept))
             removed_lines.append(separator.join(removed))
             character_lines.append(separator.join(characters))
+            censor_filtered_lines.append(separator.join(censor_kept))
 
         return (
             "\n".join(filtered_lines),
@@ -450,6 +607,7 @@ class CLTaggerActionFilter:
             removed_count,
             "\n".join(character_lines),
             character_count,
+            "\n".join(censor_filtered_lines),
         )
 
 
