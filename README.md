@@ -8,7 +8,8 @@ A small ComfyUI node pack for prompt text, CL Tagger output, and LoRA trigger wo
 | --- | --- | --- |
 | Random Text Picker | `text/random` | Selects text from files by random seed, sequence, or index. |
 | Anima Prompt Formatter | `text/anima` | Normalizes Anima tags, underscores, separators, and parentheses. |
-| CL Tagger Action Filter | `text/tagger` | Extracts action tags and exact CL Tagger v2.00 character tags. |
+| CL Tagger v2 | `text/tagger` | Runs CL Tagger v2 directly without depending on ComfyUI Mira. |
+| CL Tagger Action Filter | `text/tagger` | Removes character, copyright, and intrinsic appearance tags while preserving action and scene context. |
 | LoRA Trigger Loader | `loaders/lora` | Loads a LoRA and outputs its saved trigger-word preset. |
 
 ## Install
@@ -32,14 +33,39 @@ reinstalling the node does not overwrite them. Existing presets from the old
 custom-node location are copied there automatically the first time they are
 loaded or saved.
 
-## CL Tagger Filter
+## CL Tagger v2
 
-Connect Mira `CL Tagger v2` text output to `CL Tagger Action Filter`.
-`balanced` is the recommended preset; `strict` keeps fewer tags and
-`all_candidates` is intended for testing.
+Put each complete model version under
+`ComfyUI/models/cl_tagger_v2/<version>`. A version directory must contain
+`model.onnx`, `model.onnx.data`, and `model_vocabulary.json`.
 
-The bundled action classification is experimental. Character matching is exact
-against the 49,516 Character entries in CL Tagger v2.00.
+The model selector includes the official `v2_00` and `v2_01a` releases. When
+the selected model is incomplete or absent, the node downloads the required
+files from `cella110n/cl_tagger_v2` on Hugging Face before inference. This is a
+gated model: accept its license on Hugging Face and authenticate with
+`hf auth login` or `HF_TOKEN` before the first automatic download.
+
+The `CL Tagger v2` node is included directly in this plugin and does not modify
+or depend on ComfyUI Mira. Its internal node ID remains compatible with the
+previous Mira integration, so existing workflows reconnect after restart.
+
+Connect `CL Tagger v2` text output to `CL Tagger Action Filter`.
+`balanced` is the recommended preset. The filter keeps General prompt content
+by default and removes exact Character/Copyright tags plus high-confidence
+intrinsic appearance tags. `include_gaze` controls whether gaze and eye-state
+tags such as `looking at viewer` and `closed eyes` remain in the output.
+
+Character matching is exact against the 49,516 Character entries and copyright
+matching is exact against the 9,025 Copyright entries in CL Tagger v2.00.
+Appearance classification is deliberately conservative because short tag
+phrases are ambiguous; action, scene, clothing, fluid, and relation tags remain
+unless they are also an exact identity tag.
+
+The main `filtered_tags` output also removes censorship artifacts such as
+`censored`, `mosaic censoring`, `bar censor`, and `blur censor`, while preserving
+positive tags such as `uncensored` and `decensored`. The appended
+`censor_filtered_tags` output performs only this censorship-artifact removal and
+leaves character, copyright, appearance, action, and scene tags untouched.
 
 ## Update
 
